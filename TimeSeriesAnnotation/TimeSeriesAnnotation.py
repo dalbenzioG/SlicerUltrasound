@@ -68,7 +68,9 @@ def postModuleDiscovery():
     
 def addCustomLayouts():
     layoutManager = slicer.app.layoutManager()
-    customLayout = """
+    
+    # Existing 2D+3D layout
+    customLayout2D3D = """
     <layout type="horizontal" split="true">
     <item>
     <view class="vtkMRMLSliceNode" singletontag="Red">
@@ -84,38 +86,7 @@ def addCustomLayouts():
     </item>
     </layout>
     """
-    layoutManager.layoutLogic().GetLayoutNode().AddLayoutDescription(501, customLayout)
-
-def registerSampleData():
-    """Add data sets to Sample Data module."""
-    # It is always recommended to provide sample data for users to make it easy to try the module,
-    # but if no sample data is available then this method (and associated startupCompeted signal connection) can be removed.
-
-    import SampleData
-
-    iconsPath = os.path.join(os.path.dirname(__file__), "Resources/Icons")
-
-    # To ensure that the source code repository remains small (can be downloaded and installed quickly)
-    # it is recommended to store data sets that are larger than a few MB in a Github release.
-
-    # TimeSeriesAnnotation1
-    SampleData.SampleDataLogic.registerCustomSampleDataSource(
-        # Category and sample name displayed in Sample Data module
-        category="TimeSeriesAnnotation",
-        sampleName="TimeSeriesAnnotation1",
-        # Thumbnail should have size of approximately 260x280 pixels and stored in Resources/Icons folder.
-        # It can be created by Screen Capture module, "Capture all views" option enabled, "Number of images" set to "Single".
-        thumbnailFileName=os.path.join(iconsPath, "TimeSeriesAnnotation1.png"),
-        # Download URL and target file name
-        uris=["https://onedrive.live.com/download?resid=7230D4DEC6058018%21115152&authkey=!AO0-Um9UZcAXwcw"],
-        fileNames=["1133_LandmarkingScan_Sa_Test.mrb"],
-        # Checksum to ensure file integrity. Can be computed by this command:
-        #  import hashlib; print(hashlib.sha256(open(filename, "rb").read()).hexdigest())
-        checksums=["SHA256:3b5a0ffe9a50c0473e22123826fed3e049441e11417291bee80d1832a2a433ef"],
-        # This node name will be used when the data set is loaded
-        loadFileType=['SceneFile'],
-        loadFiles=[True]
-    )
+    layoutManager.layoutLogic().GetLayoutNode().AddLayoutDescription(501, customLayout2D3D)
 
 #
 # TimeSeriesAnnotationParameterNode
@@ -144,6 +115,8 @@ class TimeSeriesAnnotationParameterNode:
     progressMessage: str = ""  # Progress bar message
     progressShow: bool = False  # Show progress bar
     progressCancelRequest: bool = False  # Cancel export request
+    multiFrameVisualization: bool = False  # Enable/disable multi-frame view
+    multiFrameLayoutId: int = 502  # Custom layout ID for multi-frame view
     
 #
 # TimeSeriesAnnotationWidget
@@ -155,6 +128,7 @@ class TimeSeriesAnnotationWidget(ScriptedLoadableModuleWidget, VTKObservationMix
     """
     
     LAYOUT_2D3D = 501
+    LAYOUT_MULTI_FRAME = 21  # Use built-in SlicerLayoutThreeOverThreeView
     OUTPUT_FOLDER_SETTING = "TimeSeriesAnnotation/OutputFolder"
     
     def __init__(self, parent=None) -> None:
@@ -244,6 +218,9 @@ class TimeSeriesAnnotationWidget(ScriptedLoadableModuleWidget, VTKObservationMix
         self.ui.deleteAllRecordedButton.connect("clicked(bool)", self.onDeleteAllRecordedButton)
         self.ui.sampleDataButton.connect("clicked(bool)", self.onSampleDataButton)
         
+        # Multi-frame visualization button
+        self.ui.multiFrameVisualizationButton.connect("toggled(bool)", self.onMultiFrameVisualizationButton)
+        
         # Create a progress bar for tracking export process
         self.exportProgressBar = None
         
@@ -257,6 +234,18 @@ class TimeSeriesAnnotationWidget(ScriptedLoadableModuleWidget, VTKObservationMix
         
     def cleanup(self) -> None:
         """Called when the application closes and the module widget is destroyed."""
+        # Clean up multi-frame volume copies
+        if hasattr(self, 'multiFrameVolumes'):
+            for volume in self.multiFrameVolumes:
+                if volume and volume.GetScene():
+                    slicer.mrmlScene.RemoveNode(volume)
+            self.multiFrameVolumes.clear()
+        
+        # Clean up multi-frame variables
+        for attr in ['multiFrameVolumes', 'multiFrameMapping', 'multiFrameViews', 'multiFrameBaseFrame', '_originalFrame', '_lastLayout']:
+            if hasattr(self, attr):
+                delattr(self, attr)
+        
         self.removeObservers()
 
     def enter(self) -> None:
@@ -287,9 +276,25 @@ class TimeSeriesAnnotationWidget(ScriptedLoadableModuleWidget, VTKObservationMix
         else:
             self.ui.inputsCollapsibleButton.collapsed = False
         
-        # Set layout
+        # Set layout - sync with multi-frame visualization state
         layoutManager = slicer.app.layoutManager()
-        layoutManager.setLayout(self._lastLayout)
+        currentLayout = layoutManager.layout
+        
+        # Check if multi-frame visualization should be active
+        if hasattr(self._parameterNode, 'multiFrameVisualization') and self._parameterNode.multiFrameVisualization:
+            # Multi-frame mode should be active
+            if currentLayout != 21:  # Not in Three Over Three layout
+                layoutManager.setLayout(21)  # Switch to Three Over Three
+                # Wait for layout to be set up, then setup the multi-frame views
+                qt.QTimer.singleShot(300, self.setupMultiFrameViews)
+        else:
+            # Multi-frame mode should not be active
+            if currentLayout == 21:  # Currently in Three Over Three layout
+                # Switch to the stored layout or default to Red slice only
+                layoutManager.setLayout(self._lastLayout if hasattr(self, '_lastLayout') else 6)
+            else:
+                # Use the stored layout
+                layoutManager.setLayout(self._lastLayout)
 
         # Fit slice view to background
         redController = slicer.app.layoutManager().sliceWidget('Red').sliceController()
@@ -303,7 +308,12 @@ class TimeSeriesAnnotationWidget(ScriptedLoadableModuleWidget, VTKObservationMix
             self._parameterNodeGuiTag = None
             self.removeObserver(self._parameterNode, vtk.vtkCommand.ModifiedEvent, self._onParameterNodeModified)
         
-        self._lastLayout = slicer.app.layoutManager().layout  # If the user explicitly changed the layout, recover that when re-entering the module
+        # Only save the layout if it's not the multi-frame layout (21)
+        # This prevents saving the multi-frame layout as the "last layout" which would
+        # cause issues when returning to the module
+        currentLayout = slicer.app.layoutManager().layout
+        if currentLayout != 21:  # Not in Three Over Three layout
+            self._lastLayout = currentLayout
         
         self.ui.segmentEditorWidget.uninstallKeyboardShortcuts()
         self.disconnectKeyboardShortcuts()
@@ -459,6 +469,17 @@ class TimeSeriesAnnotationWidget(ScriptedLoadableModuleWidget, VTKObservationMix
         if self._parameterNode and self._parameterNode.ultrasoundModel:
             self._parameterNode.ultrasoundModel.GetDisplayNode().SetVisibility(not self._parameterNode.showUltrasoundModel)
         
+        # Handle multi-frame visualization updates
+        if hasattr(self._parameterNode, 'multiFrameVisualization') and self._parameterNode.multiFrameVisualization:
+            self.ui.multiFrameVisualizationButton.checked = True
+            # Update frame positions if sequence browser changed (but only if we're actually in multi-frame mode)
+            if (hasattr(self, 'multiFrameMapping') and 
+                hasattr(self, 'multiFrameVolumes') and 
+                slicer.app.layoutManager().layout == 21):  # Only if in Three Over Three layout
+                self.updateMultiFramePositions()
+        else:
+            self.ui.multiFrameVisualizationButton.checked = False
+        
         self._updatingGuiFromParameterNode = False
         
         # Update progress bar
@@ -493,8 +514,36 @@ class TimeSeriesAnnotationWidget(ScriptedLoadableModuleWidget, VTKObservationMix
             msgBox.exec_()
             return
         
-        self.logic.captureCurrentFrame()
-        self.onSkipButton()
+        # Check if in multi-frame mode
+        if (hasattr(self._parameterNode, 'multiFrameVisualization') and 
+            self._parameterNode.multiFrameVisualization and
+            hasattr(self, 'multiFrameActiveIndex')):
+            
+            # Multi-frame sequential workflow
+            logging.info(f"Capturing frame in multi-frame mode, active index: {self.multiFrameActiveIndex}")
+            
+            # Save segmentation for current active frame
+            self.logic.captureCurrentFrame()
+            
+            # Mark current frame as segmented
+            self.multiFrameSegmentedFrames.add(self.multiFrameActiveIndex)
+            logging.info(f"Marked frame {self.multiFrameActiveIndex} as segmented")
+            
+            # Move to next frame
+            nextIndex = self.multiFrameActiveIndex + 1
+            if nextIndex < 6:
+                # Move to next frame in current set
+                self.setActiveFrameInMultiView(nextIndex)
+                logging.info(f"Advanced to next frame: {nextIndex}")
+            else:
+                # Completed current set, advance to next frame set
+                logging.info("Completed current frame set, advancing to next set")
+                self.advanceToNextFrameSet()
+        else:
+            # Regular single-frame workflow
+            self.logic.captureCurrentFrame()
+            self.onSkipButton()
+        
         self._onParameterNodeModified() # Update GUI widgets
         
     def onSkipButton(self) -> None:
@@ -504,6 +553,27 @@ class TimeSeriesAnnotationWidget(ScriptedLoadableModuleWidget, VTKObservationMix
             logging.error("Parameter node is invalid")
             return
         
+        # Check if in multi-frame mode
+        if (hasattr(self._parameterNode, 'multiFrameVisualization') and 
+            self._parameterNode.multiFrameVisualization and
+            hasattr(self, 'multiFrameActiveIndex')):
+            
+            # Multi-frame sequential workflow - just advance to next frame
+            logging.info(f"Skipping frame in multi-frame mode, active index: {self.multiFrameActiveIndex}")
+            
+            # Move to next frame without capturing
+            nextIndex = self.multiFrameActiveIndex + 1
+            if nextIndex < 6:
+                # Move to next frame in current set
+                self.setActiveFrameInMultiView(nextIndex)
+                logging.info(f"Skipped to next frame: {nextIndex}")
+            else:
+                # Completed current set, advance to next frame set
+                logging.info("Completed current frame set, advancing to next set")
+                self.advanceToNextFrameSet()
+            return
+        
+        # Regular single-frame workflow
         if not self._parameterNode.inputBrowser or not self._parameterNode.segmentationBrowser:
             logging.error("Input or segmentation browser is invalid")
             return
@@ -677,6 +747,441 @@ class TimeSeriesAnnotationWidget(ScriptedLoadableModuleWidget, VTKObservationMix
         # Close the dialog
         msgBox.close()
         
+    def onMultiFrameVisualizationButton(self, checked) -> None:
+        """Toggle multi-frame visualization mode."""
+        logging.info(f"onMultiFrameVisualizationButton: {checked}")
+        
+        if not self._parameterNode:
+            logging.error("Parameter node is invalid")
+            return
+        
+        if not self._parameterNode.inputBrowser:
+            logging.error("Input browser is invalid")
+            self.ui.multiFrameVisualizationButton.checked = False
+            return
+        
+        self._parameterNode.multiFrameVisualization = checked
+        
+        if checked:
+            self.activateMultiFrameVisualization()
+        else:
+            self.deactivateMultiFrameVisualization()
+
+    def activateMultiFrameVisualization(self) -> None:
+        """Activate multi-frame visualization using built-in Three Over Three layout."""
+        logging.info("Activating multi-frame visualization")
+        
+        # Store current layout and frame for restoration
+        self._lastLayout = slicer.app.layoutManager().layout
+        self._originalFrame = self._parameterNode.inputBrowser.GetSelectedItemNumber()
+        
+        # Initialize multi-frame tracking variables
+        self.multiFrameActiveIndex = 0  # Which view is currently active (0-5)
+        self.multiFrameSegmentedFrames = set()  # Track which frames in current set have been segmented
+        
+        # Switch to built-in Three Over Three layout (layout ID 21)
+        layoutManager = slicer.app.layoutManager()
+        layoutManager.setLayout(21)  # SlicerLayoutThreeOverThreeView
+        
+        # Wait for layout to be set up, then setup the multi-frame views
+        qt.QTimer.singleShot(300, self.setupMultiFrameViews)
+        
+        # Update button state
+        self.ui.multiFrameVisualizationButton.text = "Disable Multi-Frame View"
+        self.ui.multiFrameVisualizationButton.toolTip = "Switch back to single frame view"
+
+    def deactivateMultiFrameVisualization(self) -> None:
+        """Deactivate multi-frame visualization and return to single view showing the last frame from multi-view."""
+        logging.info("Deactivating multi-frame visualization")
+        
+        # Reset parameter node flag first
+        if self._parameterNode:
+            self._parameterNode.multiFrameVisualization = False
+        
+        # Set browser to the last frame that was visible in multi-frame view (frame 6)
+        if hasattr(self, 'multiFrameMapping') and self._parameterNode and self._parameterNode.inputBrowser:
+            # Get the frame indices that were displayed
+            frameIndices = list(self.multiFrameMapping.values())
+            if frameIndices:
+                # Use the last frame (6th frame) as the target
+                lastFrame = max(frameIndices)
+                self._parameterNode.inputBrowser.SetSelectedItemNumber(lastFrame)
+                logging.info(f"Returning to single view at frame {lastFrame+1} (last frame from multi-view)")
+        
+        # Clean up multi-frame volume copies
+        if hasattr(self, 'multiFrameVolumes'):
+            for volume in self.multiFrameVolumes:
+                if volume and volume.GetScene():
+                    slicer.mrmlScene.RemoveNode(volume)
+                    logging.info(f"Removed volume copy: {volume.GetName()}")
+            self.multiFrameVolumes.clear()
+            delattr(self, 'multiFrameVolumes')
+        
+        # Clean up stored variables
+        if hasattr(self, 'multiFrameMapping'):
+            delattr(self, 'multiFrameMapping')
+        if hasattr(self, 'multiFrameViews'):
+            delattr(self, 'multiFrameViews')
+        if hasattr(self, 'multiFrameBaseFrame'):
+            delattr(self, 'multiFrameBaseFrame')
+        if hasattr(self, '_originalFrame'):
+            delattr(self, '_originalFrame')
+        if hasattr(self, 'multiFrameActiveIndex'):
+            delattr(self, 'multiFrameActiveIndex')
+        if hasattr(self, 'multiFrameSegmentedFrames'):
+            delattr(self, 'multiFrameSegmentedFrames')
+        
+        # Restore previous layout (typically Red slice only)
+        layoutManager = slicer.app.layoutManager()
+        layoutManager.setLayout(self._lastLayout if hasattr(self, '_lastLayout') else 6)  # 6 = Red slice only
+        
+        # Reset volume reslice drivers to normal for main views
+        self.resetVolumeResliceDrivers()
+        
+        # Update button state
+        self.ui.multiFrameVisualizationButton.text = "Enable Multi-Frame View"
+        self.ui.multiFrameVisualizationButton.toolTip = "Show 6 consecutive frames for annotation"
+
+    def setupMultiFrameViews(self) -> None:
+        """Setup multi-frame views to show different consecutive frames using independent sequence copies."""
+        if not self._parameterNode or not self._parameterNode.inputBrowser:
+            return
+        
+        inputBrowser = self._parameterNode.inputBrowser
+        currentFrame = inputBrowser.GetSelectedItemNumber()  # This is time T
+        skipFrames = self._parameterNode.inputSkipNumber + 1  # This is the skip setting
+        totalFrames = inputBrowser.GetNumberOfItems()
+        
+        # Calculate frame indices for the 6 views
+        frameIndices = []
+        for i in range(6):
+            frameIndex = currentFrame + (i * skipFrames)
+            if frameIndex < totalFrames:
+                frameIndices.append(frameIndex)
+            else:
+                # Wrap around if we exceed total frames
+                frameIndices.append(frameIndex % totalFrames)
+        
+        logging.info(f"Current frame: {currentFrame}, Skip frames: {skipFrames}")
+        logging.info(f"Setting up multi-frame views with indices: {frameIndices}")
+        
+        # Use explicit view order for Three Over Three layout to ensure proper frame mapping
+        # Frame 0 -> Red, Frame 1 -> Green, Frame 2 -> Yellow, etc.
+        layoutManager = slicer.app.layoutManager()
+        sliceViewsToUse = ['Red', 'Green', 'Yellow', 'Red+', 'Green+', 'Yellow+']
+        
+        # Verify all views exist and are available
+        availableViews = []
+        for viewName in sliceViewsToUse:
+            if layoutManager.sliceWidget(viewName):
+                availableViews.append(viewName)
+            else:
+                logging.warning(f"View {viewName} not available in current layout")
+        
+        sliceViewsToUse = availableViews
+        logging.info(f"Using slice views in order: {sliceViewsToUse}")
+        
+        # Create independent sequence copies for each view
+        self.createIndependentSequenceCopies(frameIndices)
+        
+        # Setup each view with its independent sequence copy
+        for i, viewName in enumerate(sliceViewsToUse):
+            if i < len(frameIndices) and i < len(self.multiFrameVolumes):
+                self.setupSingleMultiFrameView(viewName, frameIndices[i], i)
+        
+        # Store frame mapping and setup info for updates
+        self.multiFrameMapping = {sliceViewsToUse[i]: frameIndices[i] for i in range(len(frameIndices))}
+        self.multiFrameViews = sliceViewsToUse
+        self.multiFrameBaseFrame = currentFrame
+        
+        # Initialize first frame as active
+        self.updateActiveFrameIndicator(0)
+
+    def createIndependentSequenceCopies(self, frameIndices) -> None:
+        """Create independent volume copies for each frame to display simultaneously."""
+        if not self._parameterNode or not self._parameterNode.inputBrowser:
+            return
+        
+        # Clean up any existing multi-frame volumes
+        if hasattr(self, 'multiFrameVolumes'):
+            for volume in self.multiFrameVolumes:
+                if volume and volume.GetScene():
+                    slicer.mrmlScene.RemoveNode(volume)
+        
+        self.multiFrameVolumes = []
+        
+        inputBrowser = self._parameterNode.inputBrowser
+        originalFrame = inputBrowser.GetSelectedItemNumber()
+        
+        # Create a volume copy for each frame
+        for i, frameIndex in enumerate(frameIndices):
+            # Set browser to target frame
+            inputBrowser.SetSelectedItemNumber(frameIndex)
+            
+            # Create a new volume node for this frame
+            volumeName = f"MultiFrameVolume_{i+1}_Frame_{frameIndex+1}"
+            multiFrameVolume = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLScalarVolumeNode", volumeName)
+            
+            # Copy the current frame's image data
+            if self._parameterNode.inputVolume:
+                # Copy image data
+                imageData = vtk.vtkImageData()
+                imageData.DeepCopy(self._parameterNode.inputVolume.GetImageData())
+                multiFrameVolume.SetAndObserveImageData(imageData)
+                
+                # Copy geometry (spacing, origin, directions)
+                multiFrameVolume.SetSpacing(self._parameterNode.inputVolume.GetSpacing())
+                multiFrameVolume.SetOrigin(self._parameterNode.inputVolume.GetOrigin())
+                
+                # Copy IJK to RAS matrix
+                ijkToRAS = vtk.vtkMatrix4x4()
+                self._parameterNode.inputVolume.GetIJKToRASMatrix(ijkToRAS)
+                multiFrameVolume.SetIJKToRASMatrix(ijkToRAS)
+                
+                # Copy transform if exists
+                transformNode = self._parameterNode.inputVolume.GetParentTransformNode()
+                if transformNode:
+                    multiFrameVolume.SetAndObserveTransformNodeID(transformNode.GetID())
+                
+                # Create display node
+                multiFrameVolume.CreateDefaultDisplayNodes()
+                
+                # Copy display properties
+                if self._parameterNode.inputVolume.GetDisplayNode():
+                    sourceDisplayNode = self._parameterNode.inputVolume.GetDisplayNode()
+                    targetDisplayNode = multiFrameVolume.GetDisplayNode()
+                    if targetDisplayNode:
+                        targetDisplayNode.Copy(sourceDisplayNode)
+                
+                logging.info(f"Created independent volume copy {i+1} for frame {frameIndex+1}")
+            
+            self.multiFrameVolumes.append(multiFrameVolume)
+        
+        # Restore original frame
+        inputBrowser.SetSelectedItemNumber(originalFrame)
+
+    def setupSingleMultiFrameView(self, viewName, frameIndex, volumeIndex) -> None:
+        """Setup a single slice view to show a specific frame using independent volume copy."""
+        layoutManager = slicer.app.layoutManager()
+        sliceWidget = layoutManager.sliceWidget(viewName)
+        
+        if not sliceWidget:
+            logging.warning(f"Could not find slice widget: {viewName}")
+            return
+        
+        sliceNode = sliceWidget.mrmlSliceNode()
+        sliceLogic = sliceWidget.sliceLogic()
+        compositeNode = sliceLogic.GetSliceCompositeNode()
+        
+        # Use the independent volume copy for this view
+        if volumeIndex < len(self.multiFrameVolumes):
+            multiFrameVolume = self.multiFrameVolumes[volumeIndex]
+            
+            # Set this specific frame's volume as background
+            compositeNode.SetBackgroundVolumeID(multiFrameVolume.GetID())
+            
+            # Setup volume reslice driver for this view
+            resliceLogic = slicer.modules.volumereslicedriver.logic()
+            resliceLogic.SetDriverForSlice(multiFrameVolume.GetID(), sliceNode)
+            resliceLogic.SetModeForSlice(6, sliceNode)  # Transverse mode
+            resliceLogic.SetFlipForSlice(True, sliceNode)
+            
+            # Set slice resolution to match volumes
+            sliceNode.SetSliceResolutionMode(slicer.vtkMRMLSliceNode.SliceResolutionMatchVolumes)
+            
+            # Copy orientation from Red slice to ensure consistency (only if not Red itself)
+            if viewName != 'Red':
+                redSliceNode = slicer.mrmlScene.GetNodeByID('vtkMRMLSliceNodeRed')
+                if redSliceNode:
+                    # Copy the orientation matrix from Red slice
+                    redSliceToRAS = redSliceNode.GetSliceToRAS()
+                    sliceNode.GetSliceToRAS().DeepCopy(redSliceToRAS)
+                    sliceNode.UpdateMatrices()
+            
+            # Handle overlay with same opacity as main view
+            if self._parameterNode.showOverlay:
+                compositeNode.SetForegroundOpacity(0.3)
+            else:
+                compositeNode.SetForegroundOpacity(0.0)
+            
+            # Set segmentation visibility (same segmentation for all views)
+            if self._parameterNode.segmentation:
+                segmentationDisplayNode = self._parameterNode.segmentation.GetDisplayNode()
+                if segmentationDisplayNode:
+                    segmentationDisplayNode.SetVisibility(True)
+                    segmentationDisplayNode.SetVisibility2D(True)
+            
+            # Fit slice to background
+            sliceWidget.sliceController().fitSliceToBackground()
+            
+            # Update slice view label to show frame number clearly
+            sliceNode.SetLayoutLabel(f"Frame {frameIndex+1}")
+            
+            logging.info(f"Setup view {viewName} for frame {frameIndex+1} using independent volume {volumeIndex+1}")
+        else:
+            logging.error(f"No volume copy available for view {viewName} (index {volumeIndex})")
+
+    def resetVolumeResliceDrivers(self) -> None:
+        """Reset volume reslice drivers when exiting multi-frame mode."""
+        if not self._parameterNode or not self._parameterNode.inputVolume:
+            return
+        
+        # Reset main slice views to their original states
+        resliceLogic = slicer.modules.volumereslicedriver.logic()
+        
+        # Get layout manager to find all current slice views
+        layoutManager = slicer.app.layoutManager()
+        
+        for viewName in layoutManager.sliceViewNames():
+            sliceWidget = layoutManager.sliceWidget(viewName)
+            if sliceWidget:
+                sliceNode = sliceWidget.mrmlSliceNode()
+                if sliceNode:
+                    resliceLogic.SetDriverForSlice(self._parameterNode.inputVolume.GetID(), sliceNode)
+                    resliceLogic.SetModeForSlice(6, sliceNode)
+                    resliceLogic.SetFlipForSlice(True, sliceNode)
+                    # Reset label
+                    sliceNode.SetLayoutLabel("")
+
+    def updateMultiFramePositions(self) -> None:
+        """Update frame positions in multi-frame view when main browser position changes."""
+        # Only update if we have all the required attributes and are in multi-frame mode
+        if not (hasattr(self, 'multiFrameMapping') and 
+                hasattr(self, 'multiFrameVolumes') and 
+                hasattr(self, '_parameterNode') and 
+                self._parameterNode and 
+                self._parameterNode.multiFrameVisualization):
+            return
+        
+        # Only update if we're in multi-frame layout
+        layoutManager = slicer.app.layoutManager()
+        if layoutManager.layout != 21:  # Three Over Three layout
+            return
+        
+        # Check if the base frame actually changed
+        currentFrame = self._parameterNode.inputBrowser.GetSelectedItemNumber()
+        if hasattr(self, 'multiFrameBaseFrame') and self.multiFrameBaseFrame == currentFrame:
+            return  # No change needed
+        
+        # Recalculate and update frame positions
+        logging.info("Updating multi-frame positions due to browser change")
+        self.setupMultiFrameViews()
+
+    def updateActiveFrameIndicator(self, activeIndex) -> None:
+        """Update visual indicators on all views to show which frame is currently active."""
+        if not hasattr(self, 'multiFrameViews') or not hasattr(self, 'multiFrameMapping'):
+            return
+        
+        layoutManager = slicer.app.layoutManager()
+        
+        for i, viewName in enumerate(self.multiFrameViews):
+            if i < len(self.multiFrameViews):
+                sliceWidget = layoutManager.sliceWidget(viewName)
+                if sliceWidget:
+                    sliceNode = sliceWidget.mrmlSliceNode()
+                    if sliceNode:
+                        frameIndex = self.multiFrameMapping[viewName]
+                        if i == activeIndex:
+                            # Active frame - show "ACTIVE" label
+                            sliceNode.SetLayoutLabel(f"ACTIVE - Frame {frameIndex+1}")
+                            logging.info(f"Set view {viewName} as active frame {frameIndex+1}")
+                        else:
+                            # Inactive frame - show regular label
+                            sliceNode.SetLayoutLabel(f"Frame {frameIndex+1}")
+        
+        # Update segmentation visibility after changing active frame
+        self.updateSegmentationVisibility()
+
+    def updateSegmentationVisibility(self) -> None:
+        """Update segmentation visibility to show on active frame plus previously segmented frames."""
+        if not (hasattr(self, 'multiFrameActiveIndex') and 
+                hasattr(self, 'multiFrameSegmentedFrames') and 
+                hasattr(self, 'multiFrameViews') and
+                hasattr(self, '_parameterNode') and 
+                self._parameterNode and 
+                self._parameterNode.segmentation):
+            return
+
+        layoutManager = slicer.app.layoutManager()
+        segmentationDisplayNode = self._parameterNode.segmentation.GetDisplayNode()
+
+        if not segmentationDisplayNode:
+            return
+
+        for i, viewName in enumerate(self.multiFrameViews):
+            sliceWidget = layoutManager.sliceWidget(viewName)
+            if not sliceWidget:
+                continue
+
+            sliceNode = sliceWidget.mrmlSliceNode()
+            if not sliceNode:
+                continue
+
+            # Show segmentation on active frame or previously segmented frames
+            shouldShow = (i == self.multiFrameActiveIndex or i in self.multiFrameSegmentedFrames)
+
+            # Version-safe visibility control (Slicer 5.4-5.7 compatible)
+            if hasattr(segmentationDisplayNode, "SetDisplayVisibilityForView"):
+                segmentationDisplayNode.SetDisplayVisibilityForView(sliceNode.GetID(), shouldShow)
+            elif hasattr(segmentationDisplayNode, "SetVisibility2DForView"):
+                segmentationDisplayNode.SetVisibility2DForView(sliceNode.GetID(), shouldShow)
+            else:
+                segmentationDisplayNode.SetVisibility(shouldShow)
+
+        logging.debug(f"Set segmentation visibility for {viewName}: {shouldShow}")
+
+
+    def setActiveFrameInMultiView(self, activeIndex) -> None:
+        """Set the active frame in multi-view mode and sync with main browser."""
+        if not hasattr(self, 'multiFrameViews') or activeIndex >= len(self.multiFrameViews):
+            return
+        
+        # Update active index
+        self.multiFrameActiveIndex = activeIndex
+        
+        # Get the corresponding frame index for the active view
+        viewName = self.multiFrameViews[activeIndex]
+        frameIndex = self.multiFrameMapping[viewName]
+        
+        # Set main browser to corresponding frame
+        if self._parameterNode and self._parameterNode.inputBrowser:
+            self._parameterNode.inputBrowser.SetSelectedItemNumber(frameIndex)
+            logging.info(f"Set active frame to {activeIndex} (view {viewName}, frame {frameIndex+1})")
+
+        # Load segmentation for current frame
+        self.logic.loadSegmentationForCurrentFrame()
+
+        # Update visual indicators and segmentation visibility
+        self.updateActiveFrameIndicator(activeIndex)
+
+    def advanceToNextFrameSet(self) -> None:
+        """Advance to the next set of 6 frames after completing current set."""
+        if not (hasattr(self, 'multiFrameBaseFrame') and 
+                hasattr(self, '_parameterNode') and 
+                self._parameterNode.inputBrowser):
+            return
+        
+        # Calculate next starting frame: currentBase + (6 * skipFrames)
+        skipFrames = self._parameterNode.inputSkipNumber + 1
+        nextFrame = self.multiFrameBaseFrame + (6 * skipFrames)
+        totalFrames = self._parameterNode.inputBrowser.GetNumberOfItems()
+        
+        # Wrap around if we exceed total frames
+        if nextFrame >= totalFrames:
+            nextFrame = nextFrame % totalFrames
+        
+        logging.info(f"Advancing to next frame set: {nextFrame+1} (was at {self.multiFrameBaseFrame+1})")
+        
+        # Set browser to new starting frame
+        self._parameterNode.inputBrowser.SetSelectedItemNumber(nextFrame)
+        
+        # Reset tracking variables for new frame set
+        self.multiFrameActiveIndex = 0
+        self.multiFrameSegmentedFrames.clear()
+        
+        # Refresh multi-frame views with new frame set
+        self.setupMultiFrameViews()
+
 #
 # TimeSeriesAnnotationLogic
 #
@@ -719,88 +1224,74 @@ class TimeSeriesAnnotationLogic(ScriptedLoadableModuleLogic):
             parameterNode.reconstructedVolume = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLScalarVolumeNode", "ReconstructedVolume")
             parameterNode.reconstructedVolume.CreateDefaultDisplayNodes()
 
+    def loadSegmentationForCurrentFrame(self):
+        """
+        Load segmentation corresponding to the currently selected frame
+        into the live segmentation node.
+        """
+        param = self.getParameterNode()
+        if not (param.segmentation and param.segmentationBrowser and param.inputBrowser):
+            logging.error("Cannot load segmentation: missing nodes")
+            return
+
+        segSeq = param.segmentationBrowser.GetSequenceNode(param.segmentation)
+        if not segSeq:
+            logging.warning("No segmentation sequence found")
+            return False
+
+        # ✅ Get the master sequence node (from the input browser)
+        inputSeq = param.inputBrowser.GetMasterSequenceNode()
+        if not inputSeq:
+            logging.error("No master sequence node found in input browser")
+            return
+        frameIndex = param.inputBrowser.GetSelectedItemNumber()
+        frameValue = inputSeq.GetNthIndexValue(frameIndex)
+
+        existingSegmentation = segSeq.GetDataNodeAtValue(frameValue)
+        if existingSegmentation:
+            logging.info(f"Loading existing segmentation for frame {frameValue}")
+            param.segmentation.Copy(existingSegmentation)
+        else:
+            logging.info(f"No existing segmentation for frame {frameValue}, clearing current segmentation")
+            self.eraseCurrentSegmentation()
+
     def captureCurrentFrame(self):
         """
-        Record the current frame and segmentation in the segmentation browser.
+        Capture and store the current segmentation state for the active frame.
+        Each frame's segmentation is saved in the segmentation sequence node.
         """
-        parameterNode = self.getParameterNode()
-        currentAttributeIndexStr = parameterNode.segmentation.GetAttribute(self.ORIGINAL_IMAGE_INDEX)
-        if currentAttributeIndexStr == "None" or currentAttributeIndexStr == "":
-            currentAttributeIndexStr = None
+        param = self.getParameterNode()
+        if not (param.segmentation and param.segmentationBrowser and param.inputBrowser):
+            logging.error("Cannot capture: missing required nodes")
+            return
 
-        selectedSegmentation = parameterNode.segmentation
-        sequencesLogic = slicer.modules.sequences.logic()
+        # Get or create the segmentation sequence node
+        segSeq = param.segmentationBrowser.GetSequenceNode(param.segmentation)
+        if not segSeq:
+            logging.info("Segmentation not yet synchronized, adding to segmentation browser")
+            segSeq = slicer.modules.sequences.logic().AddSynchronizedNode(None, param.segmentation, param.segmentationBrowser)
+            param.segmentationBrowser.SetRecording(segSeq, False)
 
-        # Check if the segmentation browser is empty
-        if not parameterNode.segmentationBrowser.GetNumberOfSynchronizedSequenceNodes():
-            # Create a temporary QLabel to display a message
-            self.infoLabel = qt.QLabel("Adding proxy nodes from input browser and segmentation node...")
-            self.infoLabel.setWindowFlags(qt.Qt.ToolTip)
-            self.infoLabel.setStyleSheet("background-color:  #0ABAB5; padding: 10px;")
-            self.infoLabel.setAlignment(qt.Qt.AlignCenter)
-            self.infoLabel.setGeometry(100, 100, 400, 50)  # Set position and size of the message label
-            self.infoLabel.show()
+        # ✅ Get the master sequence node (the ultrasound or input frame sequence)
+        inputSeq = param.inputBrowser.GetMasterSequenceNode()
+        if not inputSeq:
+            logging.error("No master sequence node found in input browser")
+            return
+    
+        frameIndex = param.inputBrowser.GetSelectedItemNumber()
+        frameValue = inputSeq.GetNthIndexValue(frameIndex)
 
-            # Process to add nodes
-            inputProxyNodes = vtk.vtkCollection()
-            parameterNode.inputBrowser.GetAllProxyNodes(inputProxyNodes)
-            totalNodes = inputProxyNodes.GetNumberOfItems()
+        # ✅ Store segmentation for this frame
+        logging.info(f"Saving segmentation for frame index {frameIndex} (value={frameValue})")
+        segSeq.SetDataNodeAtValue(param.segmentation, frameValue)
 
-            for i in range(totalNodes):
-                proxyNode = inputProxyNodes.GetItemAsObject(i)
-                synchronizedSequenceNode = sequencesLogic.AddSynchronizedNode(None, proxyNode, parameterNode.segmentationBrowser)
-                # Enable recording for the added synchronized sequence node
-                parameterNode.segmentationBrowser.SetRecording(synchronizedSequenceNode, True)
-
-            # Add selected segmentation as proxy node
-            segmentationSequenceNode = sequencesLogic.AddSynchronizedNode(None, selectedSegmentation,
-                                                                              parameterNode.segmentationBrowser)
-            # Enable recording for the segmentation node as well
-            parameterNode.segmentationBrowser.SetRecording(segmentationSequenceNode, True)
-
-            # Change the message to show success
-            self.infoLabel.setText("Proxy nodes and segmentation added successfully.")
-            qt.QTimer.singleShot(5000, self.infoLabel.hide)  # Hide the label after 7 seconds
-        else:
-            # Existing functionality for handling non-empty segmentation browser
-            if not parameterNode.segmentationBrowser.GetSequenceNode(selectedSegmentation):
-                segmentationSequenceNode = sequencesLogic.AddSynchronizedNode(None, selectedSegmentation,
-                                                                                  parameterNode.segmentationBrowser)
-            else:
-                segmentationSequenceNode = parameterNode.segmentationBrowser.GetSequenceNode(selectedSegmentation)
-
-
-        print('segmentationSequenceNode:', segmentationSequenceNode)
+        # ✅ Optional: update segmented-frame indicators if available
+        if hasattr(self, "widget") and hasattr(self.widget, "multiFrameSegmentedFrames"):
+            self.widget.multiFrameSegmentedFrames.add(frameIndex)
+            if hasattr(self.widget, "updateSegmentedFrameIndicators"):
+                self.widget.updateSegmentedFrameIndicators()
+  
         
-        selectedSegmentation = parameterNode.segmentation
-        segmentationSequenceNode = parameterNode.segmentationBrowser.GetSequenceNode(selectedSegmentation)
-        previousAttributeIndex = None
-        numSegmentationNodes = segmentationSequenceNode.GetNumberOfDataNodes()
-        for i in range(numSegmentationNodes):
-            segmentationNode = segmentationSequenceNode.GetNthDataNode(i)
-            savedIndex = segmentationNode.GetAttribute(self.ORIGINAL_IMAGE_INDEX)
-            if currentAttributeIndexStr == savedIndex and currentAttributeIndexStr is not None:
-                previousAttributeIndex = i
-                break
-        
-        # If this image has been previously recorded, then update the segmentation
-        
-        try:
-            previousAttributeIndex = int(previousAttributeIndex)
-        except:
-            previousAttributeIndex = None
-        
-        inputImageSequenceNode = parameterNode.segmentationBrowser.GetSequenceNode(parameterNode.inputVolume)
-        inputBrowserNode = parameterNode.inputBrowser
-        
-        if previousAttributeIndex is None:
-            selectedSegmentation.SetAttribute(self.ORIGINAL_IMAGE_INDEX, str(inputBrowserNode.GetSelectedItemNumber()))
-            parameterNode.segmentationBrowser.SaveProxyNodesState()
-            selectedSegmentation.SetAttribute(self.ORIGINAL_IMAGE_INDEX, "None")
-        else:
-            recordedIndexValue = inputImageSequenceNode.GetNthIndexValue(previousAttributeIndex)
-            segmentationSequenceNode.SetDataNodeAtValue(selectedSegmentation, recordedIndexValue)
-
     def eraseCurrentSegmentation(self):
         """
         Erase the segmentation on the current frame.
@@ -881,6 +1372,18 @@ class TimeSeriesAnnotationLogic(ScriptedLoadableModuleLogic):
         Exports data to the outputPath folder. All ultrasound images are exported from the input sequence into a np array of size (num_frames, num_rows, num_cols, 1).
         The same number and size of frames are exported in a segmentation array, even those that were not segmented.
         An indices array is exported as a third file that indicates which frames have been segmented. These should be valid indices in the first dimension of the exported arrays.
+        
+        Segmentation format:
+        - Segmentation array has shape (num_frames, num_rows, num_cols, 3) with dtype uint8
+        - Each of the 3 channels represents one label type (binary mask: 1 = label present, 0 = not present)
+        - Segments are mapped to channels by order: first segment -> channel 0, second -> channel 1, third -> channel 2
+        - Background (label = 0) is implicit: pixels where all 3 channels are 0 represent background
+        - Maximum of 3 labels per frame supported
+        
+        Metadata:
+        - A labels_present array is exported with shape (num_frames, 3) indicating which labels are present in each frame
+        - Values are 0 (label not present) or 1 (label present)
+        
         :param outputFolder: the path to the folder where the data should be exported.
         :param baseName: the base name of the exported files.
         :param useCompression: if True, the data is exported as a compressed npz file. Otherwise, the data is exported as a npy file.
@@ -906,12 +1409,14 @@ class TimeSeriesAnnotationLogic(ScriptedLoadableModuleLogic):
             indicesFilepath = os.path.join(outputFolder, f"{baseName}_indices.npz")
             transformFilepath = os.path.join(outputFolder, f"{baseName}_transform.npz")
             secondaryImageFilepath = os.path.join(outputFolder, f"{baseName}_secondary.npz")
+            labelsPresentFilepath = os.path.join(outputFolder, f"{baseName}_labels_present.npz")
         else:
             segmentationFilepath = os.path.join(outputFolder, f"{baseName}_segmentation.npy")
             imageFilepath = os.path.join(outputFolder, f"{baseName}_ultrasound.npy")
             indicesFilepath = os.path.join(outputFolder, f"{baseName}_indices.npy")
             transformFilepath = os.path.join(outputFolder, f"{baseName}_transform.npy")
             secondaryImageFilepath = os.path.join(outputFolder, f"{baseName}_secondary.npy")
+            labelsPresentFilepath = os.path.join(outputFolder, f"{baseName}_labels_present.npy")
         
         # Calculate shape of output arrays
         numFrames = inputBrowserNode.GetNumberOfItems()
@@ -1009,32 +1514,59 @@ class TimeSeriesAnnotationLogic(ScriptedLoadableModuleLogic):
         
         # Iterate through each item in the segmentation browser and convert the segmentations to volumes
         segmentationLogic = slicer.modules.segmentations.logic()
-        segmentationArray = np.zeros((numFrames, frameRows, frameCols, 1), dtype=np.uint8)  # Create empty arrays to hold segmentations
+        # Multi-channel format: 3 channels, one per label type (up to 3 labels)
+        segmentationArray = np.zeros((numFrames, frameRows, frameCols, 3), dtype=np.uint8)  # Create empty arrays to hold segmentations
+        # Metadata: track which labels are present in each frame
+        labelsPresentArray = np.zeros((numFrames, 3), dtype=np.uint8)  # Track which labels exist per frame
         segmentationBrowserNode.SelectFirstItem()
+        # Create temporary labelmap node for segment export
+        tempLabelmapNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLabelMapVolumeNode")
+        
         for i in range(numSegmentationItems):
             if parameterNode.progressCancelRequest == True:
                 logging.info("Exporting data is cancelled")
                 parameterNode.progressCancelRequest = False
+                slicer.mrmlScene.RemoveNode(tempLabelmapNode)
                 return
-            segmentationLogic.ExportAllSegmentsToLabelmapNode(segmentation, labelmapNode, slicer.vtkSegmentation.EXTENT_REFERENCE_GEOMETRY)
+            
             frameIndex = int(segmentation.GetAttribute(self.ORIGINAL_IMAGE_INDEX))
             frameIndices[i] = frameIndex
-            if labelmapNode.GetImageData().GetScalarType() != vtk.VTK_SHORT:
-                logging.warning("Segmentation is not of type unsigned char")
-                castFilter = vtk.vtkImageCast()
-                castFilter.SetInputData(labelmapNode.GetImageData())
-                castFilter.SetOutputScalarTypeToShort()
-                castFilter.Update()
-                labelmapNode.SetAndObserveImageData(castFilter.GetOutput())
-            labelMapArray = slicer.util.arrayFromVolume(labelmapNode)
+            
+            # Get number of segments in current segmentation (max 3)
+            numSegments = segmentation.GetSegmentation().GetNumberOfSegments()
+            
+            # Export all segments to labelmap (each segment gets a unique label value: 1, 2, 3, etc.)
+            segmentationLogic.ExportAllSegmentsToLabelmapNode(segmentation, tempLabelmapNode, slicer.vtkSegmentation.EXTENT_REFERENCE_GEOMETRY)
+            
+            # Convert to numpy array
+            labelMapArray = slicer.util.arrayFromVolume(tempLabelmapNode)
+            
+            # Extract 2D slice if needed
             if labelMapArray.ndim == 2:
-                segmentationArray[frameIndex, :, :, 0] = labelMapArray
+                labelMap2D = labelMapArray
             else:
-                segmentationArray[frameIndex, :, :, 0] = labelMapArray[0, :, :]
-            segmentationArray[frameIndex, :, :, 0] = slicer.util.arrayFromVolume(labelmapNode)
+                labelMap2D = labelMapArray[0, :, :]
+            
+            # Extract each segment by its label value and store in corresponding channel
+            # Segments are exported with values 1, 2, 3, etc. corresponding to their order
+            for segmentIndex in range(min(numSegments, 3)):  # Limit to 3 segments max
+                labelValue = segmentIndex + 1  # Label values start at 1 (0 is background)
+                
+                # Create binary mask for this segment: 1 where label equals labelValue, 0 elsewhere
+                segmentMask = (labelMap2D == labelValue).astype(np.uint8)
+                
+                # Store in corresponding channel (segmentIndex maps to channel)
+                segmentationArray[frameIndex, :, :, segmentIndex] = segmentMask
+                
+                # Track that this label is present in this frame
+                labelsPresentArray[frameIndex, segmentIndex] = 1
+            
             segmentationBrowserNode.SelectNextItem()
             parameterNode.progressValue = int((i + 1) / numSegmentationItems * 99)
             slicer.app.processEvents()
+        
+        # Clean up temporary labelmap node
+        slicer.mrmlScene.RemoveNode(tempLabelmapNode)
         
         parameterNode.progressMessage = "Saving segmentations to file..."
         slicer.app.processEvents()
@@ -1042,9 +1574,11 @@ class TimeSeriesAnnotationLogic(ScriptedLoadableModuleLogic):
         if useCompression:
             np.savez_compressed(segmentationFilepath, segmentationArray)
             np.savez_compressed(indicesFilepath, frameIndices)
+            np.savez_compressed(labelsPresentFilepath, labelsPresentArray)
         else:
             np.save(segmentationFilepath, segmentationArray)  # Save segmentations
             np.save(indicesFilepath, frameIndices)  # Save indices
+            np.save(labelsPresentFilepath, labelsPresentArray)  # Save labels present metadata
         
     
     def resetSegmenationSequenceIndex(self):

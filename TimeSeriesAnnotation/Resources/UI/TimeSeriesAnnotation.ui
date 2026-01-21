@@ -403,6 +403,63 @@
     </widget>
    </item>
    <item>
+    <widget class="ctkCollapsibleButton" name="visualizationCollapsibleButton">
+     <property name="text">
+      <string>Visualization</string>
+     </property>
+     <layout class="QVBoxLayout" name="visualizationLayout">
+      <item>
+       <widget class="QLabel" name="visualizationDescriptionLabel">
+        <property name="text">
+         <string>Enable multi-frame view to visualize and segment 6 consecutive frames simultaneously</string>
+        </property>
+        <property name="wordWrap">
+         <bool>true</bool>
+        </property>
+        <property name="styleSheet">
+         <string>QLabel { color: #666; font-style: italic; margin: 5px; }</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QPushButton" name="multiFrameVisualizationButton">
+        <property name="minimumSize">
+         <size>
+          <width>0</width>
+          <height>40</height>
+         </size>
+        </property>
+        <property name="text">
+         <string>Enable Multi-Frame View</string>
+        </property>
+        <property name="toolTip">
+         <string>Show 6 consecutive frames for annotation</string>
+        </property>
+        <property name="checkable">
+         <bool>true</bool>
+        </property>
+        <property name="styleSheet">
+         <string>QPushButton { font-weight: bold; }</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QLabel" name="multiFrameHelpLabel">
+        <property name="text">
+         <string>💡 Tip: Use the same segmentation tools across all frames. Skip frame settings determine frame spacing.</string>
+        </property>
+        <property name="wordWrap">
+         <bool>true</bool>
+        </property>
+        <property name="styleSheet">
+         <string>QLabel { color: #2196F3; font-size: 11px; margin: 5px; padding: 5px; background-color: #E3F2FD; border-radius: 3px; }</string>
+        </property>
+       </widget>
+      </item>
+     </layout>
+    </widget>
+   </item>
+   <item>
     <spacer name="verticalSpacer">
      <property name="orientation">
       <enum>Qt::Vertical</enum>
